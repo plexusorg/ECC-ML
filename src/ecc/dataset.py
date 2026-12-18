@@ -103,25 +103,7 @@ def load_reads(cfg, batch, folder, read_name="v5-a"):
 
 
 def extract_server_batch_rows(cfg, batch, folder):
-    """Return DataFrame of player lines for `batch` (fast path from historical reviewed table if present, else T.build_batch)."""
-    hist_pq = cfg.data / "v4" / "tables-reviewed-20261116" / batch / "lines-labelled.parquet"
-    cols = ["transcript", "run", "id", "time", "channel", "partner", "speaker", "account", "text", "raw_text", "judged"]
-    if hist_pq.exists():
-        df = pd.read_parquet(hist_pq, columns=cols)
-        df.insert(0, "batch", batch)
-        manifest = T.load_manifest(folder)
-        pdir = folder / "parts"
-        id_to_part = {}
-        for m in manifest["transcripts"]:
-            tr = m["transcript"]
-            for p in m["parts"]:
-                stem = p["file"][:-4]
-                for lid in _part_body_ids(pdir / p["file"]):
-                    id_to_part[(tr, lid)] = stem
-        df["part"] = [id_to_part.get((tr, lid), "") for tr, lid in zip(df.transcript, df.id)]
-        return df
-
-    # Always build fresh from raw logs so raw_text is exact (raw_info["raw"]) and never stale.
+    """Return DataFrame of player lines for `batch` rebuilt fresh from raw logs so raw_text is exact."""
     manifest = T.load_manifest(folder)
     logs = cfg.path(cfg["transcript"]["logs"])
     run_of, order = {}, {}

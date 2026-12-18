@@ -13,11 +13,11 @@ record = "{data}/record/tf"             # ECC-Server daily records: signs, books
 history = "{data}/label-history"        # where --rewrite archives replaced parts and answers
 
 [links]
-allowlist = "{data}/v4/allowlist.txt"   # allowlisted domains canonicalized in classifier model text
+allowlist = "{data}/bundle/allowlist.txt" # allowlisted domains canonicalized in classifier model text
 
 [bundle]
-private = "{data}/v4"                   # private bundle.toml and judge prompt/template texts
-cases = "{data}/v4/judge/cases-reviewed-20261116.json"
+private = "{data}/bundle"                 # private bundle.toml and judge prompt/template texts
+cases = "{data}/bundle/judge/cases-reviewed-20261116.json"
 rulings = "{data}/rulings/final-reviewed-20261116.json"
 
 [wandb]

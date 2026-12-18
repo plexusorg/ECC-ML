@@ -6,9 +6,9 @@ public (github.com/plexusorg/ECC-ML); its data, policy and model are private.
 ## Where things go
 
 - `data/` is the private folder: everything that cannot be rebuilt, and everything private. That is the labelled data
-  (`v5/`: reads, tables, private benchmarks; historical `v4/` batches/tables/judge texts; owner rulings in `rulings/`;
-  earlier versions in `label-history/`), raw chat logs (`raw/`), ECC-Server's records (`record/`), `policy.md`, and
-  `data/local.toml`. It is gitignored and backed up by `uv run backup`, all but downloaded base models in
+  (`v5/`: batches, reads, tables, private benchmarks; private bundle/judge texts in `bundle/`; owner rulings in
+  `rulings/`; earlier versions in `label-history/`), raw chat logs (`raw/`), ECC-Server's records (`record/`),
+  `policy.md`, and `data/local.toml`. It is gitignored and backed up by `uv run backup`, all but downloaded base models in
   `data/models/base/`. Run the backup only when the owner asks for one; each backup adds its changed archives to the
   backup repository for good.
 - The work folder (`[paths] work` in `data/local.toml`, outside the repository) is the scratch space: everything the

@@ -25,11 +25,10 @@ FENCE_RE = re.compile(r"^```(?:json)?\s*\n(.*)\n```\s*$", re.S)
 
 
 def batch_folder(cfg, batch):
-    for sub in ("v5", "v4"):
-        cand = cfg.data / sub / "batches" / batch
-        if (cand / "manifest.json").exists():
-            return cand
-    raise SystemExit(f"batch {batch!r} not found under data/v5/batches or data/v4/batches")
+    cand = cfg.data / "v5" / "batches" / batch
+    if (cand / "manifest.json").exists():
+        return cand
+    raise SystemExit(f"batch {batch!r} not found under data/v5/batches")
 
 
 def load_question(path):
