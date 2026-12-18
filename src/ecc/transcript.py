@@ -1,29 +1,23 @@
-"""uv run transcript BATCH: build the parts of a reader batch from the raw chat, and check them.
+"""uv run transcript BATCH: build the parts of a reader batch from raw server chat logs, and check them.
 
-A transcript is the chat of one server log file (one server uptime, or one day), or of one Creayun server on one day,
+A transcript is the chat of one server log file (one server uptime, or one day),
 as plain text a reader reads top to bottom: one line per event, `<id> <time> <channel> <speaker>: <text>`. Long
 transcripts are cut into parts of at most 12,000 tokens. A batch is a folder under [transcript] batches: manifest.json
-(its kind, the sources and what was built from them), parts/ (the part files), reads/<reader>/ (the answers,
-`uv run read`) and the line-label table (`uv run line-labels`). A part file names its transcript a "Dossier", the word
-the readers' questions use.
+(its kind, the sources and what was built from them) and parts/ (the part files). A part file names its transcript a
+"Dossier", the word the readers' questions use.
 
     uv run transcript BATCH                     rebuild BATCH's parts from its sources and compare them with the saved
                                                 parts; write them only when it has none or no read has answered them
     uv run transcript BATCH --files "tf/2026-11-1*.log.gz" ...
                                                 a new server-log batch from these log files (globs under [transcript]
                                                 logs)
-    uv run transcript BATCH --creayun           a new Creayun batch: every server and day of the Creayun message table
     uv run transcript BATCH --check             only check the saved parts
     uv run transcript BATCH --rewrite NAME      write the rebuilt parts over parts reads have answered; the saved parts
                                                 and the answers to parts that gain a line or show a line's speaker or
                                                 addressee otherwise go to [transcript] history/NAME
 
-A rebuild of a batch that has parts cuts each transcript where its saved parts were cut, so a line the builder now adds
-or leaves out changes only the part that holds it.
-
-Every build ends with the check: no IPv4 or IPv6 address, no authentication command as a line's text, no argument a
-player typed to an authentication command in that player's own lines, and for Creayun no e-mail address, key, token,
-password stated in a sentence or card number. The check prints line ids and lengths, never text.
+Every build ends with the check: no IPv4 or IPv6 address, no authentication command as a line's text, and no argument a
+player typed to an authentication command in that player's own lines. The check prints line ids and lengths, never text.
 """
 import argparse
 import collections
@@ -37,7 +31,7 @@ from . import inputs as I
 from .core import log, run, write_text
 from .inputs import IPV4, IPV6, clean, shown
 from .parse import (ADMIN, BOOT, CHAT, CMD, DATED, EDGE, GUILD, LEAVE, LINE, NICK, SUDO, VANILLA, Players, command,
-                    flagged_blocks, fold, plain_name, strings, strip_colour)
+                    fold, plain_name, strip_colour)
 
 TOKEN_BUDGET = 12_000          # per part, header and overlap included
 CHARS_PER_TOKEN = 3
@@ -921,192 +915,6 @@ def server_log_transcript(path, record, bodies=None, carry=None, state=None):
                 carried=carried, state=end, record=merged)
 
 
-# ---------------------------------------------------------------- Creayun
-
-# Secret shapes, replaced in this order. URL-bound shapes run before the e-mail and sentence shapes.
-WEBHOOK = re.compile(r"(?i)(discord(?:app)?\.com/api/webhooks/)\d+/[\w-]+")
-URL_KEY = re.compile(r"(?i)([?&#;](?:key|api_?key|apikey|token|access_?token|auth|sig|signature|secret|password|pass|"
-                     r"pwd|passcode|code|session|sid|ticket)=)[^&\s#]+")
-ANY_URL = re.compile(r"(?i)(?:https?|wss?|ftp|file)://\S+|\b(?:www\.|docs\.google\.com/|drive\.google\.com/)\S+")
-URL_ID = re.compile(r"(?<![A-Za-z0-9])(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{20,}")
-EMAIL_PASS = re.compile(r"(?i)[\w.+-]+@[\w-]+(?:\.[\w-]+)+\s*[:|]\s*\S{3,}")
-EMAIL = re.compile(r"(?i)[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}")
-SAID = re.compile(r"(?i)\b(pass(?:word)?s?|pw|pwd|passcode|pin)(\s*(?:is|=|:|-|was)\s*)(?!\[secret\])(\S+)")
-DISCORD_TOKEN = re.compile(r"\b[MNO][\w-]{23,27}\.[\w-]{6}\.[\w-]{27,40}\b")
-JWT = re.compile(r"\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{5,}")
-API_KEY = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|xox[abprs]-[\w-]{10,}|AKIA[0-9A-Z]{16}|"
-                     r"AIza[\w-]{30,})")
-DIGITS = re.compile(r"(?<![\d-])\d(?:[ -]?\d){14,18}(?![\d])")
-# a run of 32 or more characters with upper and lower case letters and digits: a key, not a keyboard mash
-KEYLIKE = re.compile(r"(?<![\w/+=-])(?=[\w+/=-]*\d)(?=[\w+/=-]*[a-z])(?=[\w+/=-]*[A-Z])[\w+/=-]{32,}")
-NETWORK = ("ayunfreedom", "ayunboom", "ayunsurvival", "creative", "survival", "boxes", "zombers", "legacy")
-
-
-def card_number(s):
-    """A 15- or 16-digit number that passes the Luhn check and starts like a card (3-6), not a run of few digits."""
-    d = re.sub(r"\D", "", s)
-    if len(d) not in (15, 16) or d[0] not in "3456" or len(set(d)) <= 3:
-        return False
-    total = 0
-    for i, ch in enumerate(reversed(d)):
-        x = int(ch) * (2 if i % 2 else 1)
-        total += x - 9 if x > 9 else x
-    return total % 10 == 0
-
-
-def hide_secrets(text, counts):
-    """The text with every secret shape replaced; counts by shape."""
-    def sub(rx, repl, t, name):
-        t, n = rx.subn(repl, t)
-        counts[name] += n
-        return t
-
-    text = sub(WEBHOOK, r"\1[secret]", text, "webhook token")
-    text = sub(URL_KEY, r"\1[secret]", text, "key in a link")
-
-    def url_ids(m):
-        u, n = URL_ID.subn("[id]", m.group(0))
-        counts["long id in a link"] += n
-        return u
-    text = ANY_URL.sub(url_ids, text)
-    text = sub(EMAIL_PASS, "[email] [secret]", text, "e-mail with password")
-    text = sub(EMAIL, "[email]", text, "e-mail address")
-    text = sub(DISCORD_TOKEN, "[secret]", text, "Discord token")
-    text = sub(JWT, "[secret]", text, "JSON web token")
-    text = sub(API_KEY, "[secret]", text, "API key")
-    text = sub(SAID, r"\1\2[secret]", text, "password stated in a sentence")
-
-    def card(m):
-        if card_number(m.group(0)):
-            counts["card-shaped number"] += 1
-            return "[long number]"
-        return m.group(0)
-    text = DIGITS.sub(card, text)
-    return sub(KEYLIKE, "[random string]", text, "key-like string")
-
-
-def creayun_secrets(exports):
-    """{lower username: words typed to an authentication command} from every flagged export in `exports` (the
-    message table keeps no authentication command, so the exports are the only place they show), and the count of
-    commands seen."""
-    secrets, seen = collections.defaultdict(set), 0
-    for path in sorted(p for p in exports.iterdir() if p.is_file() and "flagged" in p.name):
-        for _, _, user, _, message in flagged_blocks(path):
-            raw = strip_colour("\n".join(strings(message))).strip()
-            m = re.match(r"^[/\\.]+\s*(\S+)\s*(.*)$", raw, re.S)
-            if m and (AUTH.match(m.group(1).lower().split(":")[-1]) or AUTH.match(m.group(1).lower())):
-                name, args = m.group(1).lower().split(":")[-1], m.group(2).split()
-            elif AUTH_CHAT.match(raw):
-                words = raw.lstrip("/\\. ").split()
-                name, args = words[0].lower(), words[1:]
-            else:
-                continue
-            seen += 1
-            secrets[user.lower()].update(auth_arguments(name, args))
-    return secrets, seen
-
-
-def creayun_header(stem, server, day):
-    where = f"its server '{server}'" if server in NETWORK else "one of its servers (the export does not name which)"
-
-    def head(part, parts):
-        over = f" The first {OVERLAP} lines repeat the end of part {part - 1}, for context." if part > 1 else ""
-        # The part text the readers read; its words stay as the reads answered them, so rebuilt parts stay byte-equal.
-        return (f"# Dossier {stem}, part {part} of {parts}. Creayun (a Minecraft server network), {where}, {day}; "
-                f"times are to the minute (seconds always :00).\n"
-                f"# Creayun's own servers are {', '.join(NETWORK)}; players move between them with /server NAME.\n"
-                f"# Line: id time channel speaker: text. Channels: chat (everyone on this server sees), msg>NAME "
-                f"(private message to NAME). This is a selection of the chat, not all of it: lines between these may "
-                f"be missing. Names are not identities: anyone can log in under any name.{over}\n\n")
-    return head
-
-
-def creayun_lines(rows, secrets, counts):
-    """One server-day's table rows in time order (index = table row) as transcript lines. Returns ([(second, line)],
-    the kept rows, {folded row: the row shown}, {dropped row: reason}). The table has minute timestamps and already
-    folds a speaker's repeat of their previous message; the fold here (a repeat of any earlier copy within
-    FOLD_SECONDS) applies on top. The id of a line is L<row>."""
-    kept, folded, dropped, last_copy = [], {}, {}, {}
-    for r in rows.itertuples():
-        row = r.Index
-        sec = int(r.ts[11:13]) * 3600 + int(r.ts[14:16]) * 60
-        raw = r.text if isinstance(r.text, str) else ""
-        if AUTH_CHAT.match(strip_colour(raw)) or AUTH_START.match(strip_colour(raw)):
-            counts["authentication dropped"] += 1
-            dropped[row] = "authentication command"
-            continue
-        mine = secrets.get(r.speaker.lower())
-        if gives_secret(mine, strip_colour(raw)):
-            # the word itself is replaced, so the rest of the line stays readable; a line that still holds it (glued
-            # to other text in a way the replacement misses) is dropped
-            raw = strip_colour(raw)
-            for x in sorted(mine, key=len, reverse=True):
-                raw = re.sub(r"(?<!\w)" + re.escape(x) + r"(?!\w)", "[secret]", raw)
-            raw = " ".join("[secret]" if tok.strip(".,!?\"'") in mine else tok for tok in raw.split(" "))
-            counts["typed authentication argument replaced"] += 1
-            if gives_secret(mine, raw):
-                counts["authentication dropped"] += 1
-                counts["password typed as text dropped"] += 1
-                dropped[row] = "typed authentication argument"
-                continue
-        text = redact(clean(hide_secrets(redact(raw, counts), counts)), counts)
-        if not text:
-            dropped[row] = "empty"
-            continue
-        target = r.target if isinstance(r.target, str) and r.target else "unknown"
-        ch = "chat" if r.channel == "chat" else f"msg>{redact(target, counts)}"
-        speaker = redact(r.speaker, counts)
-        key = (speaker.lower(), ch, text)
-        prev = last_copy.get(key)
-        if prev and sec - prev[1] <= FOLD_SECONDS:
-            prev[0]["repeats"] += 1
-            prev[0]["until"] = sec
-            last_copy[key] = (prev[0], sec)
-            folded[row] = prev[0]["row"]
-            counts["repeats folded"] += 1
-            continue
-        item = dict(sec=sec, row=row, ch=ch, speaker=speaker, text=text, repeats=1, until=sec)
-        kept.append(item)
-        last_copy[key] = (item, sec)
-    lines = []
-    for it in kept:
-        rep = f" [sent {it['repeats']} times until {hms(it['until'])}]" if it["repeats"] > 1 else ""
-        lines.append((it["sec"], f"L{it['row']} {hms(it['sec'])} {it['ch']} {it['speaker']}: {it['text']}{rep}"))
-    return lines, [it["row"] for it in kept], folded, dropped
-
-
-def creayun_rows(messages, units=None):
-    """The rows of the Creayun message table, sorted by server, day, time and row, indexed by row; only the
-    (server, day) `units` when given."""
-    import pandas as pd
-    df = pd.read_parquet(messages, columns=["row", "ts", "server", "channel", "speaker", "target", "text"])
-    df["day"] = df.ts.str[:10]
-    if units is not None:
-        df = df[pd.MultiIndex.from_frame(df[["server", "day"]]).isin(pd.MultiIndex.from_tuples(sorted(units)))]
-    return df.sort_values(["server", "day", "ts", "row"], kind="stable").set_index("row")
-
-
-def creayun_transcripts(cfg, units=None):
-    """{stem: transcript} of every Creayun server-day (or of `units`), each transcript with its parts, rows, folds and
-    drops."""
-    d = cfg["transcript"]
-    secrets, seen = creayun_secrets(cfg.path(d["exports"]))
-    log.info("authentication commands in the exports: %d; words kept for the leak test: %d from %d names", seen,
-             sum(len(v) for v in secrets.values()), len(secrets))
-    out = {}
-    for (server, day), rows in creayun_rows(cfg.path(d["messages"]), units).groupby(["server", "day"], sort=True):
-        counts = collections.Counter()
-        lines, ids, folded, dropped = creayun_lines(rows, secrets, counts)
-        if not lines:
-            continue
-        stem = f"creayun-{server}-{day}"
-        out[stem] = dict(stem=stem, server=server, day=day, counts=counts, parts=split(lines, creayun_header(stem, server, day)),
-                         ids=[f"L{x}" for x in ids], rows=[int(x) for x in ids],
-                         folded={str(k): int(v) for k, v in folded.items()},
-                         dropped={str(k): v for k, v in dropped.items()})
-    return out
-
-
 # ---------------------------------------------------------------- batches
 
 def batch_dir(cfg, name):
@@ -1172,9 +980,6 @@ def saved_bodies(folder, entry):
 def build_batch(cfg, manifest, folder=None):
     """[(manifest entry, transcript)] of every transcript the manifest names, built from its sources; a server-log transcript whose
     parts `folder` holds is cut where they were cut. A source that holds no transcript line gives no transcript (None)."""
-    if manifest.get("kind") == "creayun":
-        built = creayun_transcripts(cfg, {(m["server"], m["day"]) for m in manifest["transcripts"]})
-        return [(m, built.get(m["transcript"])) for m in manifest["transcripts"]]
     logs, record = cfg.path(cfg["transcript"]["logs"]), cfg.path(cfg["transcript"]["record"])
     run_of = {f"{src}/{f}": r for src in {m["source"].split("/")[0] for m in manifest["transcripts"]}
               for f, r in runs(logs / src).items()}
@@ -1206,10 +1011,6 @@ def build_batch(cfg, manifest, folder=None):
 
 
 def new_manifest(cfg, args):
-    if args.creayun:
-        return {"kind": "creayun", "transcripts": [{"transcript": s, "source": f"creayun-messages.parquet {d['server']} "
-                                                 f"{d['day']}", "server": d["server"], "day": d["day"]}
-                                                for s, d in creayun_transcripts(cfg).items()]}
     logs = cfg.path(cfg["transcript"]["logs"])
     files = sorted({p for g in args.files for p in logs.glob(g) if p.is_file()
                     and (DATED.match(p.name) or p.name == "latest.log")})
@@ -1220,31 +1021,11 @@ def new_manifest(cfg, args):
 
 # ---------------------------------------------------------------- the check
 
-# Secret shapes searched in a Creayun batch, which has no server log to take typed passwords from per transcript.
-# Placeholders the builder writes ([secret], [email], [id]) do not match.
-SHAPES = {
-    "e-mail address": re.compile(r"(?i)[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}"),
-    "key in a link": re.compile(r"(?i)[?&#;](?:key|api_?key|apikey|token|access_?token|auth|sig|signature|secret|"
-                                r"password|pass|pwd|passcode|code|session|sid|ticket)=(?!\[secret\])[^&\s#]+"),
-    "webhook token": re.compile(r"(?i)/api/webhooks/\d+/"),
-    "Discord token": re.compile(r"[MNO][\w-]{23,27}\.[\w-]{6}\.[\w-]{27,40}"),
-    "JSON web token": re.compile(r"eyJ[\w-]{10,}\.[\w-]{10,}"),
-    "API key": re.compile(r"(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|xox[abprs]-[\w-]{10,}|AKIA[0-9A-Z]{16}|"
-                          r"AIza[\w-]{30,})"),
-    "password stated in a sentence": re.compile(r"(?i)\b(?:pass(?:word)?s?|pw|pwd|passcode)\s*(?:is|=|:|was)\s*"
-                                                r"(?!\[secret\])[^\s\[]"),
-    "card-shaped number": re.compile(r"(?<![\d-])\d(?:[ -]?\d){14,18}(?!\d)"),
-    "long id in a link": re.compile(r"(?i)(?:(?:https?|wss?|ftp|file)://|www\.)\S*?(?<![A-Za-z0-9])(?=[A-Za-z0-9_-]*\d)"
-                                    r"(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{20,}"),
-    "key-like string": re.compile(r"(?<![\w/+=-])(?=[\w+/=-]*\d)(?=[\w+/=-]*[a-z])(?=[\w+/=-]*[A-Z])[\w+/=-]{32,}"),
-}
-
-
-def check_part(text, secrets, shapes):
-    """(problems, mentions) of one part. A problem is an address, an authentication command as a line's text, a word
-    the line's speaker typed to an authentication command (`secrets`, keyed by lower name), or with `shapes` a secret
-    shape. Each problem names its line id and kind, never the text. Mentions are lines that name an authentication
-    command in a sentence ("do /shib link"); they stay."""
+def check_part(text, secrets):
+    """(problems, mentions) of one part. A problem is an address, an authentication command as a line's text, or a word
+    the line's speaker typed to an authentication command (`secrets`, keyed by lower name). Each problem names its line
+    id and kind, never the text. Mentions are lines that name an authentication command in a sentence ("do /shib link");
+    they stay."""
     problems, mentions = [], 0
     for line in text.splitlines():
         lid = line.split(" ", 1)[0]
@@ -1263,11 +1044,6 @@ def check_part(text, secrets, shapes):
         for s in secrets.get(speaker.rsplit("=", 1)[-1].lower(), ()):
             if re.search(r"(?<!\w)" + re.escape(s) + r"(?!\w)", body):
                 problems.append(f"its speaker's authentication argument ({len(s)} chars) appears in {lid}")
-        if shapes:
-            for k, rx in SHAPES.items():
-                for hit in rx.finditer(body):
-                    if k != "card-shaped number" or card_number(hit.group(0)):
-                        problems.append(f"{k} in {lid}")
     return problems, mentions
 
 
@@ -1275,21 +1051,18 @@ class Checker:
     """The check of one batch's parts, with the authentication words of each transcript's source read once."""
 
     def __init__(self, cfg, manifest):
-        self.cfg, self.creayun = cfg, manifest.get("kind") == "creayun"
+        self.cfg = cfg
         self.source = {m["transcript"]: m["source"] for m in manifest["transcripts"]}
         self.cache = {}
 
     def secrets(self, transcript):
-        key = "creayun" if self.creayun else self.source[transcript]
+        key = self.source[transcript]
         if key not in self.cache:
-            if self.creayun:
-                self.cache[key] = creayun_secrets(self.cfg.path(self.cfg["transcript"]["exports"]))[0]
-            else:
-                self.cache[key] = typed_secrets(self.cfg.path(self.cfg["transcript"]["logs"]) / self.source[transcript])
+            self.cache[key] = typed_secrets(self.cfg.path(self.cfg["transcript"]["logs"]) / key)
         return self.cache[key]
 
     def part(self, name, text):
-        return check_part(text, self.secrets(transcript_of(name)), self.creayun)
+        return check_part(text, self.secrets(transcript_of(name)))
 
 
 def check_batch(cfg, folder, manifest):
@@ -1398,12 +1171,12 @@ def body(cfg, args):
             raise SystemExit(f"{folder} has no manifest.json")
         check_batch(cfg, folder, manifest)
         return
-    if args.files or args.creayun:
+    if args.files:
         if manifest is not None:
             raise SystemExit(f"{folder} already holds a batch; `uv run transcript {args.batch}` rebuilds it")
         manifest = new_manifest(cfg, args)
     elif manifest is None:
-        raise SystemExit(f"{folder} has no manifest.json; name its sources with --files or --creayun")
+        raise SystemExit(f"{folder} has no manifest.json; name its sources with --files")
     entries, want = [], {}
     for m, d in build_batch(cfg, manifest, folder):
         if d is None:
@@ -1454,7 +1227,6 @@ def main():
     p.add_argument("batch", help="the batch: a folder under [transcript] batches")
     p.add_argument("--files", nargs="+", metavar="GLOB", help="a new server-log batch from these log files, relative to "
                    "[transcript] logs (tf/2026-11-12-1.log.gz, \"tf/2026-11-1*.log.gz\")")
-    p.add_argument("--creayun", action="store_true", help="a new Creayun batch: every server and day of the table")
     p.add_argument("--check", action="store_true", help="only check the saved parts")
     p.add_argument("--rewrite", metavar="NAME", help="write the rebuilt parts over parts reads have answered, the saved "
                    "ones and the answers to parts that gain lines or show a line's speaker or addressee otherwise kept "

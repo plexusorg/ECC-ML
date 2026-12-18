@@ -1,8 +1,6 @@
-"""The chat-log parsing `transcript` reads the raw chat with: Paper log lines, the commands that carry a message, the
-player tracking that resolves shown and typed names to accounts (Players), and the FLAGGED embeds of Creayun's Discord
-exports."""
+"""The chat-log parsing `transcript` reads the raw chat with: Paper log lines, the commands that carry a message, and the
+player tracking that resolves shown and typed names to accounts (Players)."""
 import collections
-import json
 import re
 import unicodedata
 
@@ -219,94 +217,3 @@ CMD = re.compile(r"^(\S+) issued server command: /(\S+)(?: (.*))?$", re.S)
 ADMIN = re.compile(r"^\[ADMIN\] ([\w.]+)(?: \[[^\]]*\])?: (.*)$", re.S)
 LEAVE = re.compile(r"^(\S+) (?:lost connection: |left the game$|left$)")
 BOOT = "Starting minecraft server"
-
-
-# ---------------------------------------------------------------- Discord exports (Creayun "FLAGGED" embeds)
-
-HEADER = re.compile(r"^\[(\d+/\d+/\d+ \d+:\d+[\s\u202f][AP]M)\] (.+)$")  # Discord puts U+202F before AM/PM
-SEGMENT = re.compile(r"`((?:[^`\\]|\\.)*)`", re.S)
-UNESCAPE = re.compile(r"\\(.)", re.S)
-TRAILER = re.compile(r"^\{\w+\}$")     # {Reactions}, {Embed}, {Attachments} after the fields
-
-
-def flagged_blocks(path):
-    """(block index, time, username, server, message field) per FLAGGED embed of an export. The message field is every
-    line from "- Message: " to the end of the embed. IP fields are never read."""
-    index = 0
-    with open(path, encoding="utf-8", errors="replace") as f:
-        lines = f.read().split("\n")
-    i = 0
-    while i < len(lines):
-        m = HEADER.match(lines[i])
-        if not m or i + 1 >= len(lines) or lines[i + 1].strip() != "## FLAGGED":
-            i += 1
-            continue
-        j = i + 2
-        while j < len(lines) and not HEADER.match(lines[j]):
-            j += 1
-        fields, message = {}, None
-        for k in range(i + 2, j):
-            line = lines[k]
-            if line.startswith("- Message: "):
-                body = []
-                for rest in lines[k:j]:
-                    if TRAILER.match(rest.strip()):
-                        break
-                    body.append(rest)
-                message = "\n".join(body)[len("- Message: "):].rstrip()
-                break
-            for name in ("Username", "Server"):
-                if line.startswith(f"- {name}: "):
-                    fields[name] = line[len(name) + 4:].strip().strip("`")
-        if message is not None:
-            yield index, m.group(1), UNESCAPE.sub(r"\1", fields.get("Username", "")), \
-                UNESCAPE.sub(r"\1", fields.get("Server", "") or "unknown"), message
-            index += 1
-        i = j
-
-
-def strings(message):
-    """The texts of a message field: each `...` segment unescaped; a JSON string or component that the export split
-    over several segments is joined again."""
-    segs = [UNESCAPE.sub(r"\1", s) for s in SEGMENT.findall(message)] or [message.strip("`")]
-    out, buf, joined = [], None, 0
-    for s in segs:
-        buf, joined = (s, 1) if buf is None else (buf + "\n" + s, joined + 1)
-        if joined < 40 and unfinished(buf):
-            continue
-        out.append(buf)
-        buf = None
-    if buf is not None:
-        out.append(buf)
-    return out
-
-
-def unfinished(s):
-    """Whether s starts a JSON string or component that has not ended yet."""
-    if s.startswith('"'):
-        return len(s) < 2 or not s.endswith('"')
-    if s.startswith(("{", "[")):
-        return not json_text(s)[1] and s.count("{") + s.count("[") > s.count("}") + s.count("]")
-    return False
-
-
-def json_text(s):
-    """(plain text, is JSON) of a string that may be a JSON string or text component."""
-    if not s.startswith(('"', "{", "[")):
-        return s, False
-    for attempt in (s, s.replace("\n", "\\n")):
-        try:
-            return component(json.loads(attempt)), True
-        except (ValueError, RecursionError):
-            pass
-    return s, False
-
-
-def component(c):
-    if isinstance(c, str):
-        return c
-    if isinstance(c, list):
-        return "".join(component(x) for x in c)
-    if isinstance(c, dict):
-        return str(c.get("text", "")) + "".join(component(x) for x in c.get("extra", []))
-    return ""

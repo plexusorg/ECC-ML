@@ -1,29 +1,30 @@
-"""uv run promote [VERSION]: make a bundle the one the model host serves, by moving the W&B production alias to it.
+"""uv run promote [VERSION]: move the W&B `production` alias to an uploaded bundle.
 
-VERSION is a bundle version (<work>/bundles/<version>); without it, the bundle `uv run bundle` built last. The bundle
-must be uploaded already (`uv run bundle`). ECC-Server checks the alias on a schedule and at `ecc-server update`,
-downloads the new bundle, verifies it and swaps it in; moving the alias back to an earlier version rolls every host
-back the same way.
+ECC-Server checks the alias on a schedule and at `ecc-server update`, verifies the bundle,
+and swaps it in. Promoting an earlier version rolls back the same way.
 """
 import argparse
 
-from .bundle import uploaded, wandb_api, wandb_path
 from .core import log, run
+from .export import uploaded, wandb_api, wandb_path
 
 
 def last_built(cfg):
-    """The version of the newest bundle folder in <work>/bundles."""
-    built = sorted((p.stat().st_mtime, p.parent.name) for p in (cfg.work / "bundles").glob("v4-*/manifest.json")
-                   if not p.parent.name.endswith(".tmp"))
+    """Newest verified bundle folder under <work>/bundles/."""
+    built = sorted(
+        (p.stat().st_mtime, p.parent.name)
+        for p in (cfg.work / "bundles").glob("*/manifest.json")
+        if not p.parent.name.endswith(".tmp")
+    )
     if not built:
-        raise SystemExit(f"no bundle in {cfg.work / 'bundles'}; run `uv run bundle`")
+        raise SystemExit(f"no bundle in {cfg.work / 'bundles'}; run `uv run export` first")
     return built[-1][1]
 
 
 def body(cfg, args):
     version = args.version or last_built(cfg)
     if not uploaded(cfg, version):
-        raise SystemExit(f"W&B has no bundle {version}; run `uv run bundle` first")
+        raise SystemExit(f"W&B has no bundle {version}; run `uv run export --upload` first")
     wandb = wandb_api(cfg)
     api = wandb.Api()
     art = api.artifact(wandb_path(cfg, version))
@@ -32,8 +33,10 @@ def body(cfg, args):
         return
     try:
         previous = api.artifact(wandb_path(cfg, "production"))
-        before = next((a for a in previous.aliases if a not in ("production", "latest") and not a.startswith("v")),
-                      previous.version)
+        before = next(
+            (a for a in previous.aliases if a not in ("production", "latest") and ("-" in a or not a[1:].isdigit())),
+            previous.version,
+        )
     except wandb.errors.CommError:
         before = None
     art.aliases.append("production")
@@ -47,5 +50,5 @@ def body(cfg, args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("version", nargs="?", help="the bundle version (default: the one `uv run bundle` built last)")
+    ap.add_argument("version", nargs="?", help="bundle version (default: newest built in <work>/bundles)")
     run("promote", body, ap)

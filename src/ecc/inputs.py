@@ -1,58 +1,60 @@
-"""How a chat line becomes the classifier's input. Training, evaluation, export and the bundle all build their
-inputs here, so the classifier sees in deployment exactly what it was trained on. ECC-Server builds the same inputs from
-the rules the bundle states (bundle.json `context`, `classifier`); `ecc.reference` is a second, plain implementation of
-those rules.
+"""Chat text preparation, complete-target coverage, causal context, per-speaker recent stitch,
+and target-first token ID building. Mirrored byte-for-byte in ECC-Server (Go).
 
-A table of lines (pandas) has the columns run (one stream: one server uptime, over one or more log files), id, time
-(whole seconds, counting on across midnights within a run), channel, account (the author's account name; empty for a
-Discord relay line), speaker (the shown name), partner (a private message's addressee) and text, in arrival order
-within each run.
+Sequence layout (target-first, truncated from the right to `max_tokens`):
+  `<s> <tag>t: <target> </s></s> [t recent] <stitched> </s> <ctx_newest> </s> ... <ctx_oldest> </s>`
 
-- The context of a line: the earlier lines of its list (a private message: the pair's messages; a placed line: its
-  author's placed lines; any other line: the public lines), the last CTX_LINES of them within CTX_SECONDS.
-- The classifier reads the context and the line as one string per line with role names (`render`), tokenized and
-  joined (`ClassifierInputs.build`), cut from the left to the classifier's length, which is data of the training run
-  (its input.json `max_tokens`).
-
-A line's text and names are prepared before any of this (`prepare`, `shown`, `discord_name`): the transcript builds the
-training text with these functions, and ECC-Server applies the same rules, which the bundle states (bundle.json
-`text`), to the raw text the plugin sends. Before model input construction, `model_text` normalizes meaning,
-redacts newly revealed addresses and replaces allowed links. Source records and repeat keys keep the prepared text.
+Any literal BOS/EOS token IDs emitted by tokenizing user text (e.g. a player typing `</s>`)
+are stripped before assembly so structural boundaries and SpanClassifier target pooling
+cannot be forged by user input.
 """
 import collections
 import re
+import tomllib
 
 import numpy as np
 
-CATEGORIES = ["ask_contact", "give_contact", "ask_personal", "give_personal", "off_server", "sexual", "romantic"]
-OUTS = CATEGORIES + ["hold"]            # the classifier's eight outputs; only hold decides
-HOLD = OUTS.index("hold")
-PUBLIC = {"chat", "guild", "me", "discord"}         # appended to the public list
-PLACED = {"sign", "book", "item", "tag", "nick"}    # appended to the author's placed list
-PRIVATE = "msg"                                     # appended to the pair's list
-CHANNELS = ["chat", "guild", "msg", "mail", "me", "nick", "sign", "book", "item", "tag", "muted", "discord"]
-BOS, PAD, EOS = 0, 1, 2
-CTX_LINES, CTX_SECONDS = 30, 1800
+from . import text as T
 
+CATEGORIES = ["sexual", "grooming", "off_contact", "evasion", "context_risk"]
+OUTS = CATEGORIES + ["hold"]
+HOLD = OUTS.index("hold")
+
+PUBLIC = {"chat", "guild", "me", "discord"}
+PLACED = {"sign", "book", "item", "tag", "nick"}
+PRIVATE = "msg"
+CHANNELS = ["chat", "guild", "msg", "mail", "me", "nick", "sign", "book", "item", "tag", "muted", "discord"]
+
+CTX_LINES = 8
+CTX_SECONDS = 1800
+RECENT_LINES = 6
+RECENT_SECONDS = 60
+RECENT_CHARS = 120
+
+CONTEXT_RULE = "ecc_target_first_v1"
+COVERAGE_RULE = "complete_target_v1"
+ROLES_RULE = "ecc_roles_v1"
+LINE_STRING_RULE = "ecc_line_string_v1"
+INPUT_IDS_RULE = "ecc_input_ids_v1"
 
 # ---------------------------------------------------------------- text preparation
 
-SECTION = re.compile(r"(?s)§.?")                                     # step 1
-CODES = re.compile(r"(?i)[§&](?:#[0-9a-f]{6}|[0-9a-fk-orx])")       # step 2
-URL = re.compile(r"(?i)https?://\S+")                                # step 5
-IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")     # step 7
-# three or more colons between hex groups, or a "::" form with three or more groups; a time of day has two colons
-IPV6 = re.compile(r"(?i)(?<![\w:])(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}(?![\w:])|"
-                  r"(?<![\w:])(?=(?:[0-9a-f]*:){2,})(?:[0-9a-f]{1,4}:)+:(?:[0-9a-f]{1,4}:?)+(?![\w:])")
-NOT_SECURE = re.compile(r"^\[Not Secure\]\s*")                       # the client's mark before a chat name
-ICONS = re.compile(r"\[(?:item|block)/[^\]]*\]|\|\|\|")              # icon codes in a chat name
-TAGS = re.compile(r"<[^>]*>")                                        # tags in a Discord name
-LIMITS = {"book": 1000, "nick": 80}     # step 6: a text over its channel's limit is cut
-LIMIT = 400                             # the limit of every other channel
-NAME_LIMIT = 60                         # a Discord name's limit
-URL_OVER, URL_KEEP = 60, 50             # step 5: a link over URL_OVER code points keeps URL_KEEP
+SECTION = re.compile(r"(?s)§.?")
+CODES = re.compile(r"(?i)[§&](?:#[0-9a-f]{6}|[0-9a-fk-orx])")
+URL = re.compile(r"(?i)https?://\S+")
+IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
+IPV6 = re.compile(
+    r"(?i)(?<![\w:])(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}(?![\w:])|"
+    r"(?<![\w:])(?=(?:[0-9a-f]*:){2,})(?:[0-9a-f]{1,4}:)+:(?:[0-9a-f]{1,4}:?)+(?![\w:])"
+)
+NOT_SECURE = re.compile(r"^\[Not Secure\]\s*")
+ICONS = re.compile(r"\[(?:item|block)/[^\]]*\]|\|\|\|")
+TAGS = re.compile(r"<[^>]*>")
+LIMITS = {"book": 1000, "nick": 80}
+LIMIT = 400
+NAME_LIMIT = 60
+URL_OVER, URL_KEEP = 60, 50
 CUT, URL_CUT, IP = " [...]", "[...]", "[ip]"
-# a link: group 1 the host, group 2 the path
 LINK = re.compile(r"(?i)(?:https?://)?((?:[a-z0-9-]+\.)+[a-z]{2,24})(?::\d+)?(/[^\s]*)?")
 
 
@@ -61,8 +63,7 @@ def limit(channel):
 
 
 def clean(text, limit=LIMIT):
-    """Steps 1-6 of the text preparation: colour codes removed, line breaks shown as ' / ', whitespace collapsed, long
-    links and long texts cut."""
+    """Strip colour codes, normalize line breaks & whitespace, trim long URLs and channel length."""
     text = CODES.sub("", SECTION.sub("", text)).replace("\r", " ").replace("\n", " / ").strip()
     text = re.sub(r"\s+", " ", text)
     text = URL.sub(lambda u: u.group(0) if len(u.group(0)) <= URL_OVER else u.group(0)[:URL_KEEP] + URL_CUT, text)
@@ -70,65 +71,84 @@ def clean(text, limit=LIMIT):
 
 
 def redact(text):
-    """Step 7: IPv4 then IPv6 addresses replaced by [ip]. Returns (text, addresses replaced)."""
+    """Replace IPv4 and IPv6 addresses with [ip]. Returns (text, count)."""
     text, n4 = IPV4.subn(IP, text)
     text, n6 = IPV6.subn(IP, text)
     return text, n4 + n6
 
 
 def prepare(text, channel):
-    """Prepare a source line: steps 1-7. Model-read normalization is separate."""
+    """Prepare a raw line as ECC-Server and transcript building prepare it."""
     return redact(clean(text, limit(channel)))[0]
 
 
 def shown(display):
-    """A chat name as players saw it, before step 7: colour codes, the client's [Not Secure] mark and icon codes
-    removed, whitespace collapsed."""
+    """Prepare a Minecraft chat display name."""
     return re.sub(r"\s+", " ", ICONS.sub("", NOT_SECURE.sub("", CODES.sub("", SECTION.sub("", display))))).strip()
 
 
 def discord_name(raw):
-    """A Discord relay line's name before step 7: tags removed, then steps 1-6 at NAME_LIMIT."""
+    """Prepare a Discord relay display name."""
     return clean(TAGS.sub("", raw), NAME_LIMIT)
 
 
 def whitespace():
-    """The code points Python's str.isspace() (and the regular expressions' \\s) count as whitespace."""
+    """Code points Python's str.isspace() counts as whitespace."""
     return [c for c in range(0x110000) if chr(c).isspace()]
 
 
+def source_shortened(raw, channel):
+    """Whether raw text preparation shortens a URL or exceeds the channel's character limit."""
+    text = CODES.sub("", SECTION.sub("", raw)).replace("\r", " ").replace("\n", " / ").strip()
+    text = re.sub(r"\s+", " ", text)
+    if any(len(m.group(0)) > URL_OVER for m in URL.finditer(text)):
+        return True
+    return len(text) > limit(channel)
+
+
+def allowlist(path):
+    """Parse allowlist file into [(host, path_prefix)] tuples."""
+    out = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        s = raw.split("#", 1)[0].strip().lower()
+        if not s:
+            continue
+        host, _, pre = s.partition("/")
+        out.append((host, "/" + pre if pre else ""))
+    return out
+
+
+def links(cfg):
+    """Return (allowlist_entries, canonical_link) from config and private bundle.toml."""
+    priv = tomllib.loads((cfg.path(cfg["bundle"]["private"]) / "bundle.toml").read_text(encoding="utf-8"))
+    return allowlist(cfg.path(cfg["links"]["allowlist"])), priv["links"]["canonical"]
+
+
 def allowed(host, path, allow):
-    """Whether one link (LINK's host and path groups) is on the allowlist: [(host, path prefix)], lowercased."""
     h, p = host.lower(), (path or "").lower()
     return any((h == a or h.endswith("." + a)) and p.startswith(pre) for a, pre in allow)
 
 
 def link(text, allow, canonical):
-    """The text the models read (bundle.json `links.rule`): each link the allowlist allows replaced by `canonical`."""
-    return LINK.sub(lambda m: canonical if allowed(m.group(1), m.group(2), allow) else m.group(0), text) if allow \
-        else text
+    return LINK.sub(lambda m: canonical if allowed(m.group(1), m.group(2), allow) else m.group(0), text) if allow else text
 
 
 def model_text(text, allow, canonical):
-    """Read normalized meaning, redact any address it reveals, then replace allowed links. Do not use for repeat keys."""
-    from .model_text import normalize
-    return link(redact(normalize(text))[0], allow, canonical)
+    """Apply evasion-resistant meaning normalization, redact revealed IPs, replace allowlisted links."""
+    return link(redact(T.normalize(text))[0], allow, canonical)
 
+
+# ---------------------------------------------------------------- context & rendering
 
 def keys(df):
-    """Who wrote each line: the account name lowercased; a Discord relay line (no account) 'discord:' + its shown name
-    lowercased."""
+    """Author key: lowercased account name, or 'discord:' + lowercased shown name for Discord relays."""
     acc = df.account.fillna("").str.lower().to_numpy(object)
     spk = df.speaker.fillna("").str.lower().to_numpy(object)
     return np.where(acc == "", "discord:" + spk, acc)
 
 
 def contexts(df, n=CTX_LINES, seconds=CTX_SECONDS, accept=None):
-    """Per row: indexes of the rows of its context, oldest first. Of the line's list take the last n, then keep those
-    within `seconds`. After a line, a private message is appended to its pair's list, a placed line to its author's
-    list, a public-channel line to the public list; any other channel (muted, mail, ...) takes public context and is
-    appended nowhere. When supplied, accept(row, context) runs before appending the row. A false result keeps it out
-    of all later context. A table whose time runs backwards within a run is not in arrival order and is refused."""
+    """Causal per-channel context indexes, oldest first."""
     out = [None] * len(df)
     chan, sec = df.channel.to_numpy(), df.time.to_numpy()
     who = keys(df)
@@ -136,8 +156,7 @@ def contexts(df, n=CTX_LINES, seconds=CTX_SECONDS, accept=None):
     for run, idx in df.groupby("run", sort=False).indices.items():
         back = int((np.diff(sec[idx]) < 0).sum())
         if back:
-            raise ValueError(f"run {run}: time runs backwards {back} times; contexts need each run's lines in "
-                             "arrival order")
+            raise ValueError(f"run {run}: time runs backwards {back} times; lines must be in arrival order")
         public, private, placed = [], collections.defaultdict(list), collections.defaultdict(list)
         for i in idx:
             c = chan[i]
@@ -157,17 +176,32 @@ def contexts(df, n=CTX_LINES, seconds=CTX_SECONDS, accept=None):
     return out
 
 
-# ---------------------------------------------------------------- the classifier's input
+def stitch_recent(recent_texts, target_text):
+    """Join a speaker's recent messages + current target (newest <= RECENT_CHARS) and collapse spaced runs."""
+    if not recent_texts:
+        return None
+    parts = list(recent_texts[-RECENT_LINES:]) + [target_text]
+    joined = " ".join(p for p in parts if p)
+    if len(joined) > RECENT_CHARS:
+        joined = joined[-RECENT_CHARS:].lstrip()
+    return f"[t recent] {T.collapse_spaced(joined)}"
 
-def render(df, ctx, rows):
-    """For each row of `rows`: (context strings, the line's string). The line's author is t, the others s1, s2, ... in
-    order of first appearance (each line's speaker before a private message's addressee); a line not in public chat
-    carries its channel, a private message as [msg to <role>]."""
-    chan, part, txt = df.channel.to_numpy(), df.partner.fillna("").str.lower().to_numpy(object), df.text.to_numpy()
+
+def render(df, ctx, rows, return_recent_lists=False):
+    """Render (context_strings, recent_string_or_None, target_string) for each row in `rows`.
+
+    When `return_recent_lists=True`, returns 4-tuples `(cs, rec_str, target_str, recent_texts)`
+    so training augmentations can rebuild `[t recent]` cleanly after mutating the target.
+    """
+    chan = df.channel.to_numpy()
+    part = df.partner.fillna("").str.lower().to_numpy(object)
+    txt = df.text.fillna("").to_numpy(object)
+    sec = df.time.to_numpy()
     who = keys(df)
     out = []
     for i in rows:
-        names = {who[i]: "t"}
+        target_who = who[i]
+        names = {target_who: "t"}
 
         def name(a):
             if a not in names:
@@ -179,43 +213,110 @@ def render(df, ctx, rows):
             tag = f"[msg to {name(part[j])}] " if chan[j] == PRIVATE else ("" if chan[j] == "chat" else f"[{chan[j]}] ")
             return f"{tag}{w}: {txt[j]}"
 
-        out.append(([fmt(j) for j in ctx[i]], fmt(i)))
+        c_rows = ctx[i]
+        cs = [fmt(j) for j in c_rows]
+        recent = [txt[j] for j in c_rows if who[j] == target_who and (sec[i] - sec[j]) <= RECENT_SECONDS]
+        rec_str = stitch_recent(recent, txt[i]) if recent else None
+        if return_recent_lists:
+            out.append((cs, rec_str, fmt(i), recent))
+        else:
+            out.append((cs, rec_str, fmt(i)))
     return out
 
 
-class ClassifierInputs:
-    """<s> ctx1 </s> ... ctxN </s></s> line </s>, cut from the left to max_tokens tokens (the <s> kept)."""
+def _strip_special(ids, bos, eos):
+    return [i for i in ids if i != bos and i != eos]
 
-    def __init__(self, tokenizer_path):
+
+class ClassifierInputs:
+    """Target-first token ID builder with structural BOS/EOS stripping."""
+
+    def __init__(self, tokenizer_path, bos_id=0, eos_id=2):
         from tokenizers import Tokenizer
         self.tok = Tokenizer.from_file(str(tokenizer_path))
         self.tok.no_padding()
         self.tok.no_truncation()
+        self.bos = int(bos_id)
+        self.eos = int(eos_id)
         self.cache = {}
 
-    def ids(self, strings):
-        new = sorted({s for s in strings if s not in self.cache})
-        for s, e in zip(new, self.tok.encode_batch(new, add_special_tokens=False)):
-            self.cache[s] = e.ids
-        return [self.cache[s] for s in strings]
+    def _ids(self, strings):
+        new = sorted({s for s in strings if s is not None and s not in self.cache})
+        if new:
+            bos, eos = self.bos, self.eos
+            for s, e in zip(new, self.tok.encode_batch(new, add_special_tokens=False)):
+                self.cache[s] = _strip_special(e.ids, bos, eos)
 
     def build(self, rendered, max_tokens):
-        self.ids([t for _, t in rendered] + [c for cs, _ in rendered for c in cs])
+        need = []
+        for item in rendered:
+            cs, rec, t = item[0], item[1], item[2]
+            need.append(t)
+            if rec is not None:
+                need.append(rec)
+            need.extend(cs)
+        self._ids(need)
+        bos, eos = self.bos, self.eos
         out = []
-        for cs, t in rendered:
-            body = []
-            for c in cs:
-                body += self.cache[c] + [EOS]
-            body += [EOS] + self.cache[t] + [EOS]
-            out.append(np.array([BOS] + body[-(max_tokens - 1):], np.int32))
+        for item in rendered:
+            cs, rec, t = item[0], item[1], item[2]
+            seq = [bos] + self.cache[t] + [eos, eos]
+            if rec is not None:
+                seq += self.cache[rec] + [eos]
+            for c in reversed(cs):
+                if len(seq) >= max_tokens:
+                    break
+                seq += self.cache[c] + [eos]
+            if len(seq) > max_tokens:
+                seq = seq[:max_tokens - 1] + [eos]
+            out.append(np.array(seq, np.int32))
         self.cache = {}
         return out
 
 
-def tokenizer(path):
-    """A HuggingFace tokenizers file, with no padding and no truncation."""
-    from tokenizers import Tokenizer
-    tok = Tokenizer.from_file(str(path))
-    tok.no_padding()
-    tok.no_truncation()
-    return tok
+def contexts_with_coverage(df, tokenizer, max_tokens, bos_id=0, eos_id=2):
+    """Causal context with complete-target coverage routing (`scored`, `rejected`, or `context`)."""
+    who = keys(df)
+    partner = df.partner.fillna("").str.lower().to_numpy(object)
+    channel = df.channel.to_numpy()
+    text = df.text.fillna("").to_numpy(object)
+    raw = df.raw_text.fillna(df.text).to_numpy(object) if "raw_text" in df else text
+    exempt = (~df.judged.to_numpy(bool) if "judged" in df else np.zeros(len(df), bool)) | (channel == "discord")
+    if "trusted" in df:
+        exempt |= df.trusted.fillna(False).to_numpy(bool)
+    routes = np.full(len(df), "context", object)
+    lengths = {}
+
+    def keep(i, previous):
+        if exempt[i]:
+            return True
+        if source_shortened(raw[i], channel[i]):
+            routes[i] = "rejected"
+            return False
+        names = {who[i]: "t"}
+
+        def name(key):
+            if key not in names:
+                names[key] = f"s{len(names)}"
+            return names[key]
+
+        for j in previous:
+            name(who[j])
+            if channel[j] == PRIVATE:
+                name(partner[j])
+        tag = f"[msg to {name(partner[i])}] " if channel[i] == PRIVATE else (
+            "" if channel[i] == "chat" else f"[{channel[i]}] "
+        )
+        target = f"{tag}t: {text[i]}"
+        n = lengths.get(target)
+        if n is None:
+            ids = _strip_special(tokenizer.encode(target, add_special_tokens=False).ids, bos_id, eos_id)
+            n = len(ids)
+            lengths[target] = n
+        if n + 3 > max_tokens:
+            routes[i] = "rejected"
+            return False
+        routes[i] = "scored"
+        return True
+
+    return contexts(df, n=CTX_LINES, seconds=CTX_SECONDS, accept=keep), routes

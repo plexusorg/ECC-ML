@@ -3,49 +3,42 @@ name = "module-ecc"
 version = "0.1.0"
 description = "Data and model pipeline for Module-ECC chat safety"
 requires-python = ">=3.13,<3.14"
-# openvino, tokenizers, torch and transformers are pinned: `uv run export` converts the models with them, and other
-# versions write other graphs.
+# openvino, tokenizers, torch and transformers are pinned: `uv run export` converts the classifier with them.
 dependencies = [
-    "numpy>=2.5.4",
-    "openvino==2026.4.1",
-    "pandas>=3.1.0",
-    "pyarrow>=26.0.0",
+    "numpy>=2.5.5",
+    "openvino==2026.5.1",
+    "pandas>=3.1.2",
+    "pyarrow>=26.0.1",
     "python-dotenv>=1.2.4",
     "rich>=15.0.0",
     "safetensors>=0.8.0",
     "tokenizers==0.23.3",
-    "torch==2.14.1",
-    "transformers==5.22.2",
-    "wandb>=0.31.0",
+    "torch==2.16.0",
+    "transformers==5.27.1",
+    "wandb>=0.31.3",
 ]
 
 [project.scripts]
-status = "ecc.status:main"
 transcript = "ecc.transcript:main"
 read = "ecc.read:main"
-line-labels = "ecc.line_labels:main"
-labels = "ecc.labels:main"
-trainset = "ecc.trainset:main"
+dataset = "ecc.dataset:main"
 train = "ecc.train:main"
 export = "ecc.export:main"
-eval = "ecc.evaluate:main"
+promote = "ecc.promote:main"
 backup = "ecc.backup:main"
 restore = "ecc.restore:main"
-bundle = "ecc.bundle:main"
-promote = "ecc.promote:main"
-replay-export = "ecc.replay:main"
 
 [[tool.uv.index]]
-name = "pytorch-cu130"
-url = "https://download.pytorch.org/whl/cu130"
+name = "pytorch-cu135"
+url = "https://download.pytorch.org/whl/cu135"
 explicit = true
 
-[tool.uv.sources]
-torch = { index = "pytorch-cu130" }
-
 [build-system]
-requires = ["uv_build>=0.13.4,<0.14"]
+requires = ["uv_build>=0.14.0,<0.15"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
 module-name = "ecc"
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu135" }
