@@ -326,9 +326,9 @@ def augment_negative_rapid_short(ctx_strings, tag, rng):
     return (trimmed_ctx, new_rec, f"{tag}t: {seq[-1]}")
 
 
-def load_policy_synth(data_dir):
-    """Optional loader for private policy-grounded contrast pairs in `data/v5/synth/*.jsonl`."""
-    synth_dir = Path(data_dir) / "v5" / "synth"
+def load_policy_synth(synth_dir):
+    """Optional loader for private policy-grounded contrast pairs in `synth_dir/*.jsonl` ([train] synth)."""
+    synth_dir = Path(synth_dir)
     rendered, ys = [], []
     if not synth_dir.is_dir():
         return rendered, ys

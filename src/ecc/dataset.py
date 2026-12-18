@@ -1,5 +1,5 @@
 """Dataset builder: parse Total Freedom batches, merge policy-faithful Codex line labels,
-and write the unified line-label parquet (`data/v5/tables/tf-v5.parquet`).
+and write the unified line-label parquet ([dataset] table).
 """
 import argparse
 import json
@@ -50,9 +50,9 @@ def _part_body_ids(part_path):
     return {m.group(1) for ln in lines[start:] if (m := re.match(r"^([LR]\d+) ", ln))}
 
 
-def load_reads(cfg, batch, folder, read_name="v5-a"):
-    """Load validated Codex JSON answers for `batch`, rejecting malformed or empty objects."""
-    rdir = cfg.data / "v5" / "reads" / batch / read_name
+def load_reads(folder, read_name):
+    """Load validated Codex JSON answers of the batch in `folder`, rejecting malformed or empty objects."""
+    rdir = folder / "reads" / read_name
     pdir = folder / "parts"
     if not rdir.is_dir():
         return {}, set(), set()
@@ -181,12 +181,12 @@ def assign_split(batch, transcript):
     return "train"
 
 
-def build_tables(cfg, batches, read_name="v5-a"):
+def build_tables(cfg, batches, read_name):
     from .read import batch_folder
     all_parts = []
     for b in batches:
         folder = batch_folder(cfg, b)
-        marks, unsure, covered = load_reads(cfg, b, folder, read_name=read_name)
+        marks, unsure, covered = load_reads(folder, read_name)
         if not covered:
             log.warning("batch %s has 0 reads in %s; skipping", b, read_name)
             continue
@@ -239,9 +239,9 @@ def build_tables(cfg, batches, read_name="v5-a"):
         if col in full_df.columns:
             full_df[col] = full_df[col].map(lambda v: "" if v is None or (isinstance(v, float) and np.isnan(v)) else str(v))
     full_df["run"] = full_df["batch"] + "/" + full_df["run"]
-    out_dir = cfg.data / "v5" / "tables"
+    out_path = cfg.path(cfg["dataset"]["table"])
+    out_dir = out_path.parent
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / "tf-v5.parquet"
     write_parquet(pa.Table.from_pandas(full_df, preserve_index=False), out_path)
     summary = {}
     for sp, g in full_df[full_df.labeled].groupby("split"):
@@ -261,8 +261,8 @@ def build_tables(cfg, batches, read_name="v5-a"):
 def main():
     p = argparse.ArgumentParser(description="Build line-label parquet from Codex reads")
     p.add_argument("--batches", nargs="+", default=["full", "dec", "old", "old2"])
-    p.add_argument("--read-name", default="v5-a")
-    run("dataset", lambda cfg, args: build_tables(cfg, args.batches, args.read_name), p)
+    p.add_argument("--read-name", help="the read to merge (default: [read] name)")
+    run("dataset", lambda cfg, args: build_tables(cfg, args.batches, args.read_name or cfg["read"]["name"]), p)
 
 
 if __name__ == "__main__":

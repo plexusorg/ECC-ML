@@ -1,16 +1,27 @@
-# Module-ECC pipeline settings.
-# `data/` is the private folder (gitignored, backed up by `uv run backup`): raw chat logs,
-# labels, rulings, the policy, reader questions, judge texts, and `data/local.toml` (machine
-# paths and private settings; overrides anything here). Rebuilt artifacts (trained models,
-# bundles, logs) go to `[paths] work` in `data/local.toml`, outside the repository.
-# Credentials live in `.env` beside this file (`.env.example` lists them).
+# ECC-ML pipeline settings. data/local.toml overrides any of them.
+# {data} is the private data folder, {work} the work folder ([paths] work in data/local.toml). README: Configuration.
 data = "data"
 
 [transcript]
-batches = "{data}/v5/batches"
-logs = "{data}/raw"                     # Total Freedom server logs under this folder (tf/<file>, tf-old/<file>)
+batches = "{data}/batches"              # one folder per reader batch: manifest.json, parts/, reads/<read>/
+logs = "{data}/raw"                     # Total Freedom server logs (tf/<file>, tf-old/<file>, tf-dec/<file>)
 record = "{data}/record/tf"             # ECC-Server daily records: signs, books, item names, muted lines
-history = "{data}/label-history"        # where --rewrite archives replaced parts and answers
+history = "{data}/archive/rewrites"     # where --rewrite moves the parts it replaces and their answers
+
+[read]
+question = "{data}/questions/lines.md"  # the question every part is read with
+name = "v5-a"                           # the read `uv run read` writes and `uv run dataset` merges
+
+[dataset]
+table = "{data}/dataset/lines.parquet"  # `uv run dataset` writes it; train and export read it
+
+[train]
+verify = "{data}/train/verify/train-verify-c/verified_all.parquet"  # Codex re-reads of train lines
+hard_negatives = "{data}/train/hard-neg-patterns.txt"               # regexes; matching negatives are always kept
+synth = "{data}/train/synth"                                        # policy contrast pairs, for --synth-repeats
+
+[eval]
+redteam = "{data}/eval/redteam.jsonl"   # held-out red-team cases, scored after training
 
 [links]
 allowlist = "{data}/bundle/allowlist.txt" # allowlisted domains canonicalized in classifier model text

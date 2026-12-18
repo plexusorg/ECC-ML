@@ -414,7 +414,7 @@ def compute_rules_hash(bundle_obj):
 def _rebuild_val_sequences(cfg, tok_path, max_tokens, bos_id, eos_id):
     allow, canon = I.links(cfg)
     builder = I.ClassifierInputs(tok_path, bos_id=bos_id, eos_id=eos_id)
-    df = pd.read_parquet(cfg.data / "v5" / "tables" / "tf-v5.parquet")
+    df = pd.read_parquet(cfg.path(cfg["dataset"]["table"]))
     df["text"] = [I.model_text(t, allow, canon) if isinstance(t, str) else "" for t in df.text]
     ctx, routes = I.contexts_with_coverage(df, builder.tok, max_tokens, bos_id=bos_id, eos_id=eos_id)
     val_rows = np.flatnonzero(df["labeled"].to_numpy(bool) & (routes == "scored") & (df["split"].to_numpy() == "val"))
@@ -583,7 +583,7 @@ def main():
     p.add_argument("run_dir", nargs="?", help="Trained run directory (under <work>/train/<name>)")
     p.add_argument("--threshold", default="2pct", help="Validation cut name for recall default")
     p.add_argument("--upload", action="store_true", help="Upload verified bundle to W&B")
-    p.add_argument("--allow-below-gate", action="store_true", help="Allow export below 90%% Val ban-in-time gate (dev only)")
+    p.add_argument("--allow-below-gate", action="store_true", help="Export even when the Val ban-session gates fail (dev only)")
     p.add_argument("--prune-wandb", action="store_true", help="Prune stale W&B bundles not carrying 'production'")
     p.add_argument("--dry-run", action="store_true", help="Dry-run W&B prune")
 

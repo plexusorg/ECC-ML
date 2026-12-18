@@ -14,8 +14,8 @@ the same rule, each file over UNIT a unit of its own, <file>.tar.gz, and the oth
 <folder>/files.tar.gz (files.tar.gz for the data folder). So a change uploads the unit that holds it: one batch
 folder, one model file, a folder's small files. Archive names are paths under the backup folder. Every archived file
 is named by its path under the data folder, and the manifest lists, per archive, its SHA-256 and size and, per file,
-its SHA-256, size and modification time in nanoseconds. Restore puts the times back, because the pipeline's change
-markers (core.fingerprint) compare them: a restored folder is current to every step that was current before.
+its SHA-256, size and modification time in nanoseconds. Restore puts the times back, so a restored file matches the
+backed-up one in content and time.
 
 A backup uploads only the archives that changed. Archives are built deterministically (sorted paths, tar headers of
 name, size and modification time only, a gzip header without a time or name), so unchanged files give the same
@@ -63,8 +63,8 @@ from .core import REPO, log, run, write_text
 
 # Credentials never leave this machine; .env belongs in the repository folder, never in data/.
 SECRETS = {".env"}
-# Folders under the data folder that are left out: the pinned base model, which `uv run python -m ecc.base fetch`
-# downloads again.
+# Folders under the data folder that are left out: the base models, which `hf download` fetches again at their pinned
+# revisions (README: Base models).
 SKIPPED = {"models/base"}
 FILES = "files.tar.gz"  # the unit of a split folder's own small files
 UNIT = 64 << 20         # the most file bytes a folder unit holds before it is split

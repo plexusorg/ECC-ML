@@ -9,7 +9,7 @@ own folder). An archive uploaded in parts (ecc.backup.split) is joined from them
 and SHA-256. Each archive's SHA-256 is checked against the manifest before anything is written. A file already in the
 data folder with the same content is left as it is; when one differs, restore writes nothing and lists them, so it
 never overwrites newer work. Each written file is checked against its SHA-256 and gets its recorded modification time
-back, so every step that was current at the backup is current after it.
+back.
 
 --check downloads and verifies every archive the manifest names, wherever its bytes are, then compares every file in
 it with the data folder, and writes nothing: the proof that a backup can bring the data back.

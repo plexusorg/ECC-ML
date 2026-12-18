@@ -143,27 +143,21 @@ def _remap_padding_roles(pad_lines, base_lines):
 
 def prepare_data(cfg, model_dir, max_tokens, seed=42, max_easy_neg=50000, aug_neg_delim=4000,
                  aug_neg_surface=4000, verify_parquet=None, bleed_parquet=None, synth_repeats=0, limit=0):
-    """Load tf-v5.parquet, apply normalization + inputs, augment training split ONLY, return tokenized sets."""
+    """Load the dataset table, apply normalization + inputs, augment training split ONLY, return tokenized sets."""
     t0 = time.perf_counter()
     allow, canon = I.links(cfg)
     bos_id, pad_id, eos_id = special_token_ids(model_dir)
     tok_path = Path(model_dir) / "tokenizer.json"
     builder = I.ClassifierInputs(tok_path, bos_id=bos_id, eos_id=eos_id)
 
-    pq_path = cfg.data / "v5" / "tables" / "tf-v5.parquet"
+    pq_path = cfg.path(cfg["dataset"]["table"])
     df = pd.read_parquet(pq_path)
 
     # Apply train-split-only active-learning Codex verification if present
     verified_ok_keys = set()
     rescued_pos_count = 0
     if verify_parquet is None:
-        for cand_vp in (
-            cfg.data / "v5" / "reads" / "train-verify-c" / "verified_all.parquet",
-            cfg.data / "v5" / "reads" / "train-verify-b" / "verified.parquet",
-        ):
-            if cand_vp.exists():
-                verify_parquet = cand_vp
-                break
+        verify_parquet = cfg.path(cfg["train"]["verify"])
     if verify_parquet and Path(verify_parquet).exists():
         vdf = pd.read_parquet(verify_parquet)
         v_map = {}
@@ -249,7 +243,7 @@ def prepare_data(cfg, model_dir, max_tokens, seed=42, max_easy_neg=50000, aug_ne
         non_ascii_negs = rng.choice(non_ascii_negs, 6000, replace=False)
     hard_set.update(non_ascii_negs.tolist())
 
-    hard_pat_file = cfg.data / "v5" / "hard-neg-patterns.txt"
+    hard_pat_file = cfg.path(cfg["train"]["hard_negatives"])
     if hard_pat_file.exists():
         pats = [ln.strip() for ln in hard_pat_file.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
         neg_texts = txt_all[neg_train]
@@ -451,7 +445,7 @@ def prepare_data(cfg, model_dir, max_tokens, seed=42, max_easy_neg=50000, aug_ne
 
     # Optional balanced policy-grounded contrast pairs (disabled by default: synth_repeats=0)
     if synth_repeats > 0 and not limit:
-        syn_rendered, syn_Y = A.load_policy_synth(cfg.data)
+        syn_rendered, syn_Y = A.load_policy_synth(cfg.path(cfg["train"]["synth"]))
         for (s_cs, s_rec, s_t), s_y in zip(syn_rendered, syn_Y):
             sy_arr = np.asarray(s_y, np.float32)
             t_pos = s_t.find("t: ")
@@ -483,7 +477,7 @@ def prepare_data(cfg, model_dir, max_tokens, seed=42, max_easy_neg=50000, aug_ne
     X_val = builder.build(I.render(df, ctx, val_rows), max_tokens)
     X_test = builder.build(I.render(df, ctx, test_rows), max_tokens)
 
-    rt_path = cfg.data / "v5" / "redteam" / "benchmark.jsonl"
+    rt_path = cfg.path(cfg["eval"]["redteam"])
     rt_cases, X_rt = E.encode_redteam(rt_path, tok_path, max_tokens, allow, canon, bos_id=bos_id, eos_id=eos_id)
 
     val_df = df.iloc[val_rows][["batch", "transcript", "id", "account", "channel", "text", "hold", "ban", *I.CATEGORIES]].reset_index(drop=True)
@@ -765,7 +759,7 @@ def main():
     p.add_argument("--max-easy-neg", type=int, default=50000)
     p.add_argument("--aug-neg-delim", type=int, default=4000)
     p.add_argument("--aug-neg-surface", type=int, default=4000)
-    p.add_argument("--verify-parquet", default="")
+    p.add_argument("--verify-parquet", default="", help="Codex re-reads of train lines (default: [train] verify)")
     p.add_argument("--bleed-parquet", default="")
     p.add_argument("--synth-repeats", type=int, default=0, help="Policy contrast repeats (0 = pure real data)")
     p.add_argument("--seed", type=int, default=2026)

@@ -2,7 +2,7 @@
 
 Reads transcript parts from a batch and writes validated line-level labels
 (`action`: ban|hold, `kinds`: sexual|grooming|off_contact|evasion|context_risk) into
-`data/v5/reads/<batch>/<read_name>/<part>.json`.
+`<batch>/reads/<read_name>/<part>.json` under [transcript] batches.
 """
 import argparse
 import json
@@ -25,10 +25,10 @@ FENCE_RE = re.compile(r"^```(?:json)?\s*\n(.*)\n```\s*$", re.S)
 
 
 def batch_folder(cfg, batch):
-    cand = cfg.data / "v5" / "batches" / batch
-    if (cand / "manifest.json").exists():
-        return cand
-    raise SystemExit(f"batch {batch!r} not found under data/v5/batches")
+    folder = T.batch_dir(cfg, batch)
+    if (folder / "manifest.json").exists():
+        return folder
+    raise SystemExit(f"batch {batch!r} not found in {folder.parent}")
 
 
 def load_question(path):
@@ -96,8 +96,9 @@ def codex_cmd(exe, model, effort, work, last):
 def body(cfg, args):
     folder = batch_folder(cfg, args.batch)
     manifest = T.load_manifest(folder)
-    head = load_question(cfg.data / "v5" / "questions" / args.question)
-    out_dir = cfg.data / "v5" / "reads" / args.batch / args.read_name
+    read_name = args.read_name or cfg["read"]["name"]
+    head = load_question(args.question or cfg.path(cfg["read"]["question"]))
+    out_dir = folder / "reads" / read_name
     parts = T.part_files(folder)
     if args.parts:
         want = set(args.parts.split(","))
@@ -109,7 +110,7 @@ def body(cfg, args):
     if args.limit:
         todo = todo[:args.limit]
     log.info("read %s/%s: %d total parts, %d todo, parallel=%d, model=%s (%s)",
-             args.batch, args.read_name, len(parts), len(todo), args.parallel, args.model, args.effort)
+             args.batch, read_name, len(parts), len(todo), args.parallel, args.model, args.effort)
     if not todo:
         log.info("nothing to do")
         return
@@ -117,7 +118,7 @@ def body(cfg, args):
     if exe is None:
         raise SystemExit("codex CLI not found")
     checker = T.Checker(cfg, manifest)
-    runs = cfg.work / "read" / f"{args.batch}-{args.read_name}"
+    runs = cfg.work / "read" / f"{args.batch}-{read_name}"
     (out_dir / "invalid").mkdir(parents=True, exist_ok=True)
     lock = threading.Lock()
     pause_until = [0.0]
@@ -210,9 +211,9 @@ def body(cfg, args):
 
 def main():
     p = argparse.ArgumentParser(description="Policy-faithful Codex line labeler")
-    p.add_argument("batch", help="batch name (dec, full, old, old2)")
-    p.add_argument("read_name", default="v5-a", nargs="?", help="read name (default: v5-a)")
-    p.add_argument("--question", default="policy-v5.md")
+    p.add_argument("batch", help="the batch: a folder under [transcript] batches")
+    p.add_argument("read_name", nargs="?", help="the read to write (default: [read] name)")
+    p.add_argument("--question", help="the question file (default: [read] question)")
     p.add_argument("--model", default="gpt-6.1-sol")
     p.add_argument("--effort", default="medium")
     p.add_argument("--parallel", type=int, default=6)
