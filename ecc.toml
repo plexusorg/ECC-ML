@@ -17,6 +17,7 @@ table = "{data}/dataset/lines.parquet"  # `uv run dataset` writes it; train and 
 
 [train]
 verify = "{data}/train/verify/train-verify-c/verified_all.parquet"  # Codex re-reads of train lines
+bleed_negatives = "{data}/train/bleed-negatives.parquet"            # mined context-bleed negatives (`uv run mine-bleed`)
 hard_negatives = "{data}/train/hard-neg-patterns.txt"               # regexes; matching negatives are always kept
 synth = "{data}/train/synth"                                        # policy contrast pairs, for --synth-repeats
 

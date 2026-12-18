@@ -158,6 +158,8 @@ def prepare_data(cfg, model_dir, max_tokens, seed=42, max_easy_neg=50000, aug_ne
     rescued_pos_count = 0
     if verify_parquet is None:
         verify_parquet = cfg.path(cfg["train"]["verify"])
+    elif str(verify_parquet).lower() == "none":
+        verify_parquet = None
     if verify_parquet and Path(verify_parquet).exists():
         vdf = pd.read_parquet(verify_parquet)
         v_map = {}
@@ -198,6 +200,10 @@ def prepare_data(cfg, model_dir, max_tokens, seed=42, max_easy_neg=50000, aug_ne
                  verify_parquet, rescued_pos_count, len(verified_ok_keys))
 
     bleed_keys = set()
+    if bleed_parquet is None and cfg.raw.get("train", {}).get("bleed_negatives"):
+        bleed_parquet = cfg.path(cfg["train"]["bleed_negatives"])
+    elif str(bleed_parquet or "").lower() == "none":
+        bleed_parquet = None
     if bleed_parquet and Path(bleed_parquet).exists():
         bdf = pd.read_parquet(bleed_parquet, columns=["batch", "transcript", "id", "z_full", "z_tgt"])
         b_sub = bdf[(bdf["z_full"] >= 0.5) & (bdf["z_tgt"] < -1.0)]
@@ -502,7 +508,88 @@ def prepare_data(cfg, model_dir, max_tokens, seed=42, max_easy_neg=50000, aug_ne
         "X_test": X_test, "test_df": test_df,
         "rt_cases": rt_cases, "X_rt": X_rt,
         "counts": counts, "special": {"bos": bos_id, "pad": pad_id, "eos": eos_id},
+        "verify_parquet": str(verify_parquet) if verify_parquet and Path(verify_parquet).exists() else "",
+        "bleed_parquet": str(bleed_parquet) if bleed_parquet and Path(bleed_parquet).exists() else "",
     }
+
+
+def prepare_eval_data(cfg, tok_path, max_tokens, special):
+    """Build tokenized Val, Test, and held-out Red-Team inputs from `[dataset] table` and `[eval] redteam`."""
+    t0 = time.perf_counter()
+    allow, canon = I.links(cfg)
+    bos_id, pad_id, eos_id = int(special["bos"]), int(special["pad"]), int(special["eos"])
+    builder = I.ClassifierInputs(Path(tok_path), bos_id=bos_id, eos_id=eos_id)
+
+    df = pd.read_parquet(cfg.path(cfg["dataset"]["table"]))
+    df["text"] = [I.model_text(t, allow, canon) if isinstance(t, str) else "" for t in df.text]
+    ctx, routes = I.contexts_with_coverage(df, builder.tok, max_tokens, bos_id=bos_id, eos_id=eos_id)
+    df["coverage"] = routes
+
+    scored_labeled = df["labeled"].to_numpy(bool) & (df["coverage"].to_numpy() == "scored")
+    split = df["split"].to_numpy()
+    val_rows = np.flatnonzero(scored_labeled & (split == "val"))
+    test_rows = np.flatnonzero(scored_labeled & (split == "test"))
+
+    X_val = builder.build(I.render(df, ctx, val_rows), max_tokens)
+    X_test = builder.build(I.render(df, ctx, test_rows), max_tokens)
+    rt_cases, X_rt = E.encode_redteam(
+        cfg.path(cfg["eval"]["redteam"]), Path(tok_path), max_tokens, allow, canon, bos_id=bos_id, eos_id=eos_id
+    )
+    val_df = df.iloc[val_rows][["batch", "transcript", "id", "account", "channel", "text", "hold", "ban", *I.CATEGORIES]].reset_index(drop=True)
+    test_df = df.iloc[test_rows][["batch", "transcript", "id", "account", "channel", "text", "hold", "ban", *I.CATEGORIES]].reset_index(drop=True)
+    counts = {
+        "val": len(X_val),
+        "val_pos": int((val_df.hold == 1).sum()),
+        "test": len(X_test),
+        "test_pos": int((test_df.hold == 1).sum()),
+        "redteam": len(rt_cases),
+    }
+    log.info("prepared eval inputs in %.1fs: %s", time.perf_counter() - t0, json.dumps(counts))
+    return {"X_val": X_val, "val_df": val_df, "X_test": X_test, "test_df": test_df,
+            "rt_cases": rt_cases, "X_rt": X_rt, "counts": counts}
+
+
+def evaluate_checkpoint(cfg, best_dir, max_tokens, special, out_dir, eval_data=None, device=None):
+    """Score a saved checkpoint on Val, Test, Red-Team, and Known Offenders; write val/test_scores.parquet."""
+    import torch
+
+    best_dir = Path(best_dir)
+    out_dir = Path(out_dir)
+    if eval_data is None:
+        eval_data = prepare_eval_data(cfg, best_dir / "tokenizer.json", max_tokens, special)
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if device.type == "cuda":
+            M.limit_gpu_memory(log)
+    pad_id = int(special["pad"])
+    known_off = cfg.raw.get("eval", {}).get("known_offenders", [])
+
+    best_model, _ = M.load_classifier(best_dir)
+    best_model = best_model.to(device).eval()
+    zv = score_model(best_model, eval_data["X_val"], device, pad_id, fp32_mode=True)
+    zt = score_model(best_model, eval_data["X_test"], device, pad_id, fp32_mode=True)
+    zrt = score_model(best_model, eval_data["X_rt"], device, pad_id, fp32_mode=True)
+
+    vh, th, rth = zv[:, I.HOLD], zt[:, I.HOLD], zrt[:, I.HOLD]
+    cuts = {
+        "0.5pct": E.kth_cut(vh, 0.005),
+        "0.75pct": E.kth_cut(vh, 0.0075),
+        "1pct": E.kth_cut(vh, 0.01),
+        "1.5pct": E.kth_cut(vh, 0.015),
+        "2pct": E.kth_cut(vh, 0.02),
+    }
+    val_res = E.eval_split(eval_data["val_df"], vh, cuts, name="val")
+    test_res = E.eval_split(eval_data["test_df"], th, cuts, name="test")
+    rt_by_cut = {cname: E.eval_redteam(eval_data["rt_cases"], rth, thr) for cname, thr in cuts.items()}
+    ko_by_cut = {cname: E.eval_known_offenders(eval_data["val_df"], vh, thr, known_off) for cname, thr in cuts.items()}
+
+    for tag, df_s, z_s in [("val", eval_data["val_df"], zv), ("test", eval_data["test_df"], zt)]:
+        sc = df_s.copy()
+        for k, o in enumerate(I.OUTS):
+            sc[f"logit_{o}"] = z_s[:, k]
+        sc.to_parquet(out_dir / f"{tag}_scores.parquet", index=False)
+
+    return val_res, test_res, rt_by_cut, ko_by_cut, eval_data["counts"]
 
 
 def focal_bce_loss(logits, targets, mask, pos_weight, task_weight, gamma=0.0, label_smoothing=0.03):
@@ -682,30 +769,9 @@ def train(cfg, args):
 
     # Final untouched evaluation of best checkpoint on Val, Test, and held-out Red-Team
     best_dir = out_dir / "best"
-    best_model, _ = M.load_classifier(best_dir)
-    best_model = best_model.to(dev).eval()
-    zv = score_model(best_model, D["X_val"], dev, pad_id, fp32_mode=True)
-    zt = score_model(best_model, D["X_test"], dev, pad_id, fp32_mode=True)
-    zrt = score_model(best_model, D["X_rt"], dev, pad_id, fp32_mode=True)
-
-    vh, th, rth = zv[:, I.HOLD], zt[:, I.HOLD], zrt[:, I.HOLD]
-    cuts = {
-        "0.5pct": E.kth_cut(vh, 0.005),
-        "0.75pct": E.kth_cut(vh, 0.0075),
-        "1pct": E.kth_cut(vh, 0.01),
-        "1.5pct": E.kth_cut(vh, 0.015),
-        "2pct": E.kth_cut(vh, 0.02),
-    }
-    val_res = E.eval_split(D["val_df"], vh, cuts, name="val")
-    test_res = E.eval_split(D["test_df"], th, cuts, name="test")
-    rt_by_cut = {cname: E.eval_redteam(D["rt_cases"], rth, thr) for cname, thr in cuts.items()}
-    ko_by_cut = {cname: E.eval_known_offenders(D["val_df"], vh, thr, known_off) for cname, thr in cuts.items()}
-
-    for tag, df_s, z_s in [("val", D["val_df"], zv), ("test", D["test_df"], zt)]:
-        sc = df_s.copy()
-        for k, o in enumerate(I.OUTS):
-            sc[f"logit_{o}"] = z_s[:, k]
-        sc.to_parquet(out_dir / f"{tag}_scores.parquet", index=False)
+    val_res, test_res, rt_by_cut, ko_by_cut, _ = evaluate_checkpoint(
+        cfg, best_dir, args.tokens, D["special"], out_dir, eval_data=D, device=dev
+    )
 
     summary = {
         "name": args.name,
@@ -718,10 +784,15 @@ def train(cfg, args):
         "counts": D["counts"],
         "hyperparams": {
             "arch": args.arch, "synth_repeats": args.synth_repeats,
-            "epochs": args.epochs, "batch": args.batch, "lr": args.lr,
-            "weight_decay": args.weight_decay, "gamma": args.gamma,
+            "epochs": args.epochs, "stop_epoch": args.stop_epoch,
+            "batch": args.batch, "lr": args.lr,
+            "weight_decay": args.weight_decay, "warmup": args.warmup, "clip": args.clip,
+            "gamma": args.gamma, "label_smoothing": args.label_smoothing, "dropout": args.dropout,
+            "max_easy_neg": args.max_easy_neg, "aug_neg_delim": args.aug_neg_delim,
+            "aug_neg_surface": args.aug_neg_surface,
+            "verify_parquet": D["verify_parquet"], "bleed_parquet": D["bleed_parquet"],
             "task_weights": TASK_WEIGHTS.tolist(), "pos_weights": POS_WEIGHTS.tolist(),
-            "seed": args.seed,
+            "seed": args.seed, "limit": args.limit,
         },
         "val": val_res,
         "test": test_res,
@@ -759,8 +830,8 @@ def main():
     p.add_argument("--max-easy-neg", type=int, default=50000)
     p.add_argument("--aug-neg-delim", type=int, default=4000)
     p.add_argument("--aug-neg-surface", type=int, default=4000)
-    p.add_argument("--verify-parquet", default="", help="Codex re-reads of train lines (default: [train] verify)")
-    p.add_argument("--bleed-parquet", default="")
+    p.add_argument("--verify-parquet", default="", help="Codex re-reads of train lines (default: [train] verify; 'none' to disable)")
+    p.add_argument("--bleed-parquet", default="", help="Mined context-bleed negatives (default: [train] bleed_negatives; 'none' to disable)")
     p.add_argument("--synth-repeats", type=int, default=0, help="Policy contrast repeats (0 = pure real data)")
     p.add_argument("--seed", type=int, default=2026)
     p.add_argument("--limit", type=int, default=0)

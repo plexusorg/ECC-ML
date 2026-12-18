@@ -16,31 +16,6 @@ from . import transcript as T
 from .core import log, run, write_parquet, write_text
 
 KINDS = I.CATEGORIES
-EVENT_RE = re.compile(r"^([LR]\d+) (\d\d):(\d\d):(\d\d) (\S+) (.+?): (.*)$")
-SPEAKER_RE = re.compile(r"^(?:[^ ]+=)?(.+)$")
-REPEAT_RE = re.compile(r" \[sent (\d+) times until \d\d:\d\d:\d\d\]$")
-
-
-def parse_line(line):
-    """Parse one transcript event line -> (id, sec, channel, partner, speaker, text, sent) or None."""
-    m = EVENT_RE.match(line)
-    if not m:
-        return None
-    lid, hh, mm, ss, ch_raw, spk_raw, body = m.groups()
-    sec = int(hh) * 3600 + int(mm) * 60 + int(ss)
-    if ">" in ch_raw:
-        ch, partner = ch_raw.split(">", 1)
-    else:
-        ch, partner = ch_raw, ""
-    if ch not in I.CHANNELS:
-        return None
-    sent = 1
-    rm = REPEAT_RE.search(body)
-    if rm:
-        sent = int(rm.group(1))
-        body = body[:rm.start()]
-    spk = spk_raw.split("=", 1)[0]
-    return lid, sec, ch, partner, spk, body, sent
 
 
 def _part_body_ids(part_path):
@@ -103,7 +78,11 @@ def load_reads(folder, read_name):
 
 
 def extract_server_batch_rows(cfg, batch, folder):
-    """Return DataFrame of player lines for `batch` rebuilt fresh from raw logs so raw_text is exact."""
+    """Return DataFrame of player lines for `batch` using structured records from `T.build_batch`.
+
+    Reading structured records directly avoids regex-splitting rendered transcript lines on ": ",
+    which breaks speaker names containing ": " (e.g. "Name (ign: account)" or "RANK: A+ Player").
+    """
     manifest = T.load_manifest(folder)
     logs = cfg.path(cfg["transcript"]["logs"])
     run_of, order = {}, {}
@@ -116,50 +95,52 @@ def extract_server_batch_rows(cfg, batch, folder):
         rn, first_day = run_of[m["source"]]
         offset[m["transcript"]] = (rn, (date.fromisoformat(m["day"]) - date.fromisoformat(first_day)).days * 86400)
 
-    accounts, raws = {}, {}
-    for m, d in T.build_batch(cfg, manifest, folder):
-        if d is None:
-            continue
-        accounts.update({(d["stem"], lid): acct for lid, acct in zip(d["ids"], d["accounts"])})
-        raws.update({(d["stem"], lid): r for lid, r in zip(d["ids"], d["raw"])})
+    id_to_part = {}
+    for m in manifest["transcripts"]:
+        tr = m["transcript"]
+        for p in m["parts"]:
+            stem = p["file"][:-4]
+            for lid in _part_body_ids(folder / "parts" / p["file"]):
+                id_to_part[(tr, lid)] = stem
+
+    by_tr = {}
+    for _m, d in T.build_batch(cfg, manifest, folder):
+        if d is not None:
+            by_tr[d["stem"]] = d
 
     rows = []
     for m in sorted(manifest["transcripts"], key=lambda x: order[x["source"]]):
         tr = m["transcript"]
+        d = by_tr.get(tr)
+        if d is None:
+            continue
         rn, off = offset[tr]
-        for p in m["parts"]:
-            stem = p["file"][:-4]
-            lines = (folder / "parts" / p["file"]).read_text(encoding="utf-8").splitlines()
-            marks_idx = [i for i, ln in enumerate(lines) if re.match(r"^--- part \d+ begins here ---$", ln)]
-            start = marks_idx[0] + 1 if marks_idx else 0
-            for ln in lines[start:]:
-                parsed = parse_line(ln)
-                if parsed is None:
-                    continue
-                lid, sec, ch, partner, spk, txt, _sent = parsed
-                raw_info = raws.get((tr, lid), {})
-                raw_text = raw_info.get("raw") if isinstance(raw_info, dict) else None
-                if not isinstance(raw_text, str):
-                    raw_text = txt
-                acct = accounts.get((tr, lid), "")
-                if isinstance(acct, (tuple, list)):
-                    acct = acct[0] if acct else ""
-                judged = (ch != "discord")
-                rows.append({
-                    "batch": batch,
-                    "transcript": tr,
-                    "run": rn,
-                    "id": lid,
-                    "time": off + sec,
-                    "channel": ch,
-                    "partner": partner,
-                    "speaker": spk,
-                    "account": acct,
-                    "text": txt,
-                    "raw_text": raw_text,
-                    "judged": judged,
-                    "part": stem,
-                })
+        for lid, acct_pair, r in zip(d["ids"], d["accounts"], d["raw"]):
+            ch_raw = r["channel"]
+            ch, partner = ch_raw.split(">", 1) if ">" in ch_raw else (ch_raw, "")
+            if ch not in I.CHANNELS:
+                continue
+            spk = r["name"].split("=", 1)[0]
+            if not spk:
+                continue
+            txt = r["text"]
+            raw_text = r["raw"] if isinstance(r.get("raw"), str) else txt
+            acct = acct_pair[0] if isinstance(acct_pair, (tuple, list)) and acct_pair else ""
+            rows.append({
+                "batch": batch,
+                "transcript": tr,
+                "run": rn,
+                "id": lid,
+                "time": off + r["sec"],
+                "channel": ch,
+                "partner": partner,
+                "speaker": spk,
+                "account": acct,
+                "text": txt,
+                "raw_text": raw_text,
+                "judged": ch != "discord",
+                "part": id_to_part.get((tr, lid), ""),
+            })
     return pd.DataFrame(rows)
 
 

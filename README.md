@@ -38,7 +38,7 @@ The pipeline reads its data from the paths in `ecc.toml`, so a new read, table, 
 | `[transcript] batches`, `logs`, `record`, `history` | transcript, read, dataset | batch folders, server logs, ECC-Server records, where `--rewrite` moves replaced parts |
 | `[read] question`, `name` | read, dataset | the question parts are read with; the read that `read` writes and `dataset` merges |
 | `[dataset] table` | dataset, train, export | the labelled line table |
-| `[train] verify`, `hard_negatives`, `synth` | train | Codex re-reads of train lines; regexes for negatives always kept; policy contrast pairs |
+| `[train] verify`, `bleed_negatives`, `hard_negatives`, `synth` | train, mine-bleed | Codex re-reads of train lines; mined context-bleed negatives; regexes for negatives always kept; policy contrast pairs |
 | `[eval] redteam` | train | the held-out red-team cases |
 | `[links]`, `[bundle]` | train, export | the link allowlist; the private bundle settings, judge texts, cases, and rulings |
 | `[wandb]` | export, promote | where bundles are uploaded |
@@ -85,6 +85,8 @@ The work folder holds what the pipeline rebuilds. Nothing in it is backed up.
 | `uv run read BATCH [READ]` | Has Codex label every part of the batch that has no valid answer yet. Run it again to resume after a usage limit. |
 | `uv run dataset` | Merges a read of each batch with the server logs into the line table and assigns the splits. |
 | `uv run train --name NAME --base DIR` | Trains a classifier into `<work>/train/NAME/`. |
+| `uv run mine-bleed RUN_DIR [--out PATH]` | Scores training negatives with and without context to mine context-bleed hard negatives into `[train] bleed_negatives`. |
+| `uv run merge --name NAME RUN_A RUN_B [...] [--weights W1 W2 ...]` | Averages weights of compatible runs (model soup) into `<work>/train/NAME/` and runs full evaluation with ingredient provenance. |
 | `uv run export RUN_DIR [--upload]` | Checks a run against the ship gates, exports it to OpenVINO FP16, checks CPU parity, and builds the bundle; `--upload` sends it to W&B. |
 | `uv run export --prune-wandb [--dry-run]` | Deletes every W&B bundle version without the `production` alias. |
 | `uv run promote [VERSION]` | Moves the W&B `production` alias to a bundle (default: the newest one built here). |
@@ -122,8 +124,13 @@ counts, and the input rules the run was trained with.
 
 - Name each run after what it tests, and compare runs by their `eval_summary.json`.
 - Run with `--limit N` to train on about N rows and check a change end to end in minutes.
-- Pass `--synth-repeats N` to add the policy contrast pairs, and `--bleed-parquet PATH` to add mined context-bleed
-  negatives (`data/train/bleed-negatives.parquet`).
+- `uv run train` automatically loads `[train] verify` and `[train] bleed_negatives` if present (pass `--verify-parquet none`
+  or `--bleed-parquet none` to disable). Pass `--synth-repeats N` to add the policy contrast pairs.
+- To rebuild `bleed-negatives.parquet` from scratch, train a baseline run (`--bleed-parquet none`), then run
+  `uv run mine-bleed <work>/train/<baseline>`.
+- To build a weight-averaged model (model soup) from two runs trained on the same base model (e.g. one pure-real run
+  with `--lr 8e-6 --synth-repeats 0` and one contrast-augmented run with `--lr 7e-6 --synth-repeats 1`, both with
+  `--epochs 1.5 --stop-epoch 1.0`), run `uv run merge --name NAME RUN_A RUN_B`.
 - Put a new training input in `data/train/` and name it in `ecc.toml`. An input left in the work folder is lost with
   it.
 - Export a run against the table it was trained on: export rebuilds the validation rows from `[dataset] table`
