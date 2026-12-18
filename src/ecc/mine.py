@@ -133,7 +133,7 @@ def main():
     p.add_argument("--out", default="", help="Output parquet path (default: [train] bleed_negatives)")
     p.add_argument("--min-full", type=float, default=0.5, help="Minimum full-context hold logit")
     p.add_argument("--max-tgt", type=float, default=-1.0, help="Maximum target-only hold logit")
-    p.add_argument("--limit", type=int, default=0, help="Limit number of train negatives scored (for smoke checks)")
+    p.add_argument("--limit", type=int, default=0, help="Score only the first N train negatives (a quick check)")
     run("mine-bleed", mine_bleed, p)
 
 

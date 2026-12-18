@@ -517,7 +517,7 @@ def prepare_eval_data(cfg, tok_path, max_tokens, special):
     """Build tokenized Val, Test, and held-out Red-Team inputs from `[dataset] table` and `[eval] redteam`."""
     t0 = time.perf_counter()
     allow, canon = I.links(cfg)
-    bos_id, pad_id, eos_id = int(special["bos"]), int(special["pad"]), int(special["eos"])
+    bos_id, eos_id = int(special["bos"]), int(special["eos"])
     builder = I.ClassifierInputs(Path(tok_path), bos_id=bos_id, eos_id=eos_id)
 
     df = pd.read_parquet(cfg.path(cfg["dataset"]["table"]))
